@@ -19,11 +19,13 @@
 
 use crate::block::blocks::beehive::BeehiveBlock;
 use crate::block::blocks::infested::InfestedBlock;
+use crate::block::blocks::shulker_box::ShulkerBoxBlock;
 use crate::block::entities::beacon::BeaconBlockEntity;
 use crate::block::entities::command_block::CommandBlockEntity;
 use crate::block::entities::decorated_pot::DecoratedPotBlockEntity;
 use crate::block::entities::piston::PistonBlockEntity;
 use crate::block::entities::potent_sulfur::PotentSulfurBlockEntity;
+use crate::block::entities::shulker_box::ShulkerBoxBlockEntity;
 use crate::block::entities::{BlockEntity, block_entity_from_nbt};
 use crate::world::redstone::moving_blocks::MovingBlocks;
 use crossbeam::channel::Receiver;
@@ -117,7 +119,7 @@ pub use explosion::{
     ExplosionInteraction, SimpleExplosionDamageCalculator,
 };
 use pumpkin_config::BasicConfiguration;
-use pumpkin_data::block_properties::is_air;
+use pumpkin_data::block_properties::{ShulkerBoxProperties, is_air};
 use pumpkin_data::block_rotation::{Mirror, Rotation};
 use pumpkin_data::data_component_impl::EquipmentSlot;
 use pumpkin_data::dimension::Dimension;
@@ -127,7 +129,7 @@ use pumpkin_data::noise_settings::NoiseSettings;
 use pumpkin_data::{
     Block, BlockStateId, entity::EntityType, fluid::Fluid, item_stack::ItemStack, world::WorldEvent,
 };
-use pumpkin_data::{BlockDirection, BlockState, translation};
+use pumpkin_data::{BlockDirection, BlockState, FacingExt, translation};
 use pumpkin_inventory::Clearable;
 use pumpkin_inventory::crafting::recipe_provider::RecipeProvider;
 use pumpkin_inventory::screen_handler::InventoryPlayer;
@@ -624,6 +626,8 @@ pub struct World {
     waiting_for_terrain: DashMap<ChunkPos, FxHashMap<Uuid, Weak<Player>>>,
     /// Moving blocks, for their tick order and collisions.
     pub(crate) moving_blocks: redstone::moving_blocks::MovingBlocks,
+    /// Shulker boxes that aren't closed, for their collisions and support.
+    pub(crate) open_shulker_boxes: redstone::moving_blocks::MovingBlocks,
     pending_block_entity_migrations: crossbeam::queue::SegQueue<Vector2<i32>>,
     generation_retries: crossbeam::queue::SegQueue<ChunkPos>,
     /// Persistent custom data for the world (matching Bukkit's `PersistentDataHolder`)
@@ -865,6 +869,7 @@ impl World {
             pending_activation: crossbeam::queue::SegQueue::new(),
             waiting_for_terrain: DashMap::new(),
             moving_blocks: redstone::moving_blocks::MovingBlocks::default(),
+            open_shulker_boxes: redstone::moving_blocks::MovingBlocks::default(),
             pending_block_entity_migrations: crossbeam::queue::SegQueue::new(),
             generation_retries: crossbeam::queue::SegQueue::new(),
             custom_data: std::sync::Mutex::new(custom_data),
@@ -6533,6 +6538,12 @@ impl World {
             )?;
         // Block.playerWillDestroy runs after the break veto and before removal.
         if let Some(player) = cause.filter(|_| mining) {
+            ShulkerBoxBlock::player_will_destroy(
+                self,
+                position,
+                broken_block_state.id.to_block(),
+                player,
+            );
             self.emit_game_event_with_context(
                 pumpkin_data::game_event::GameEvent::BlockDestroy.name(),
                 position.to_centered_f64(),
@@ -6625,8 +6636,13 @@ impl World {
             None
         };
 
-        let creative_beehive_drop = if drops && cause.is_some_and(|player| player.is_creative()) {
+        let creative_drop = if drops && cause.is_some_and(|player| player.is_creative()) {
             BeehiveBlock::creative_drop_stack(self, position, broken_block, state.id)
+                .map(|stack| (position.to_f64(), stack))
+                .or_else(|| {
+                    ShulkerBoxBlock::creative_drop_stack(self, position, broken_block)
+                        .map(|stack| (position.to_centered_f64(), stack))
+                })
         } else {
             None
         };
@@ -6635,7 +6651,7 @@ impl World {
             .as_ref()
             .and_then(|(change, _)| change.outgoing_entity.as_deref());
         if drops
-            && creative_beehive_drop.is_none()
+            && creative_drop.is_none()
             && !self.drop_break_loot(position, broken_block, &params, rolled, pending, outgoing)
         {
             return None;
@@ -6643,8 +6659,8 @@ impl World {
 
         let (broken_state_id, new_state_id) =
             removed.unwrap_or_else(|| self.replace_broken_block_state(position, flags, committed));
-        if let Some(stack) = creative_beehive_drop {
-            self.drop_creative_hive(position, stack);
+        if let Some((spawn_pos, stack)) = creative_drop {
+            self.drop_creative_stack(position, spawn_pos, stack);
         }
         if release {
             let spawn_tool = tool.as_ref().unwrap_or(ItemStack::EMPTY);
@@ -6659,10 +6675,18 @@ impl World {
         Some(broken_state_id)
     }
 
-    fn drop_creative_hive(self: &Arc<Self>, position: &BlockPos, stack: ItemStack) {
-        // The stack already owns the outgoing hive's components.
+    fn drop_creative_stack(
+        self: &Arc<Self>,
+        position: &BlockPos,
+        spawn_pos: Vector3<f64>,
+        stack: ItemStack,
+    ) {
+        if stack.is_empty() {
+            return;
+        }
+        // The stack already owns the outgoing block entity's components.
         for item in crate::block::fire_block_drop_event(self, position, vec![stack]) {
-            self.spawn_item_at(position.to_f64(), item);
+            self.spawn_item_at(spawn_pos, item);
         }
     }
 
@@ -6805,9 +6829,7 @@ impl World {
             .flatten();
         if flags.contains(BlockFlags::SKIP_DROPS)
             && cause.is_some_and(|p| p.gamemode.load() == pumpkin_util::GameMode::Creative)
-            && (self
-                .get_block_entity(position)
-                .is_some_and(|entity| entity.drops_for_creative_player())
+            && (ShulkerBoxBlock::has_creative_drop(self, position, broken_block)
                 || BeehiveBlock::creative_drop_stack(self, position, broken_block, state).is_some())
         {
             flags.remove(BlockFlags::SKIP_DROPS);
@@ -7610,6 +7632,37 @@ impl World {
             .unwrap_or_default()
     }
 
+    /// Vanilla `ShulkerBoxBlock.getShape` while the box isn't closed, block-local, and where the
+    /// lid points.
+    pub(crate) fn open_shulker_box_lid(
+        &self,
+        pos: &BlockPos,
+    ) -> Option<(BlockDirection, BoundingBox)> {
+        use pumpkin_data::tag::{self, Taggable};
+        if self.open_shulker_boxes.is_empty() {
+            return None;
+        }
+        let (block, state) = self.get_block_and_state(pos);
+        if !block.has_built_in_tag(&tag::Block::MINECRAFT_SHULKER_BOXES) {
+            return None;
+        }
+        let entity = self.get_live_block_entity(pos)?;
+        let shulker_box = entity.as_any().downcast_ref::<ShulkerBoxBlockEntity>()?;
+        if shulker_box.is_closed() {
+            return None;
+        }
+        let facing = ShulkerBoxProperties::from_state_id(state.id)
+            .facing
+            .to_block_direction();
+        Some((facing, shulker_box.bounding_box(facing)))
+    }
+
+    /// Vanilla `isRedstoneConductor`, which an open shulker box isn't.
+    #[must_use]
+    pub fn is_redstone_conductor(&self, pos: &BlockPos, state: &BlockState) -> bool {
+        state.is_solid_block() && self.open_shulker_box_lid(pos).is_none()
+    }
+
     /// The block entity at `block_pos` if it is live, without restoring it from the chunk.
     #[must_use]
     pub fn get_live_block_entity(&self, block_pos: &BlockPos) -> Option<Arc<dyn BlockEntity>> {
@@ -7791,11 +7844,17 @@ impl World {
         if !heart {
             self.track_ticking_block_entity(chunk_pos, block_pos, &block_entity);
         }
+        let replaced = live
+            .get(&block_pos)
+            .is_some_and(|old| !Arc::ptr_eq(old, &block_entity));
         live.insert(block_pos, block_entity);
         if moving {
             self.moving_blocks.track(block_pos);
         }
         drop(live);
+        if replaced {
+            self.open_shulker_boxes.untrack(&block_pos);
+        }
         if heart {
             self.level.read_chunk_sync(&chunk_pos, |chunk| {
                 self.refresh_heart_ticker(chunk, block_pos);
@@ -8480,6 +8539,10 @@ impl World {
 impl BlockAccessor for World {
     fn moving_piston_collision_shapes(&self, pos: &BlockPos) -> Vec<BoundingBox> {
         Self::moving_piston_collision_shapes(self, pos)
+    }
+
+    fn open_shulker_box_lid(&self, pos: &BlockPos) -> Option<(BlockDirection, BoundingBox)> {
+        self.open_shulker_box_lid(pos)
     }
 
     fn get_block(&self, position: &BlockPos) -> &'static Block {
