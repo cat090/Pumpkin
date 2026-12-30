@@ -7,7 +7,7 @@ use std::{
     io::{Cursor, Error, Write},
     net::SocketAddr,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
     },
     time::Instant,
@@ -100,6 +100,7 @@ use crate::{
     },
     plugin::{
         api::events::world::chunk_send::ChunkSend,
+        player::LeaveReason,
         server::packet::{
             BedrockConnectionPacketReceivedEvent, BedrockConnectionPacketSentEvent, PacketSentEvent,
         },
@@ -268,6 +269,7 @@ pub struct BedrockClient {
     pub streaming_packs: std::sync::Mutex<HashMap<String, BedrockStreamingPack>>,
     /// An notifier that is triggered when this client is closed.
     close_token: CancellationToken,
+    pub(super) leave_reason: OnceLock<LeaveReason>,
     last_seen: Arc<AtomicCell<std::time::Instant>>,
     incoming_game_packet_send: Sender<RawPacket>,
     incoming_game_packet_recv: Mutex<Option<Receiver<RawPacket>>>,
@@ -342,6 +344,7 @@ impl BedrockClient {
             stonecutter_recipes: ArcSwap::default(),
             streaming_packs: std::sync::Mutex::new(HashMap::new()),
             close_token: CancellationToken::new(),
+            leave_reason: OnceLock::new(),
             last_seen: Arc::new(AtomicCell::new(std::time::Instant::now())),
             incoming_game_packet_send: incoming_send,
             incoming_game_packet_recv: Mutex::new(Some(incoming_recv)),
@@ -409,6 +412,7 @@ impl BedrockClient {
             stonecutter_recipes: ArcSwap::default(),
             streaming_packs: std::sync::Mutex::new(HashMap::new()),
             close_token: CancellationToken::new(),
+            leave_reason: OnceLock::new(),
             last_seen: self.last_seen.clone(),
             incoming_game_packet_send: incoming_send,
             incoming_game_packet_recv: Mutex::new(Some(incoming_recv)),
@@ -576,6 +580,7 @@ impl BedrockClient {
     async fn tick_connection(&self) -> bool {
         if self.last_seen.load().elapsed() > std::time::Duration::from_secs(10) {
             debug!("Bedrock client {} timed out", self.address);
+            let _ = self.leave_reason.set(LeaveReason::TimedOut);
             self.close().await;
             return false;
         }
@@ -626,6 +631,7 @@ impl BedrockClient {
     }
 
     pub fn try_kick(&self, reason: DisconnectReason, message: String) {
+        let _ = self.leave_reason.set(reason.into());
         warn!("Closing connection for {}: {message}", self.address);
         let packet = CDisconnect::new(reason as i32, message);
         if let Some(data) = self
@@ -647,6 +653,7 @@ impl BedrockClient {
     }
 
     pub async fn kick(self: &Arc<Self>, reason: DisconnectReason, message: String) {
+        let _ = self.leave_reason.set(reason.into());
         warn!("Closing connection for {}: {message}", self.address);
         self.send_disconnect_and_close(CDisconnect::new(reason as i32, message))
             .await;
@@ -660,6 +667,7 @@ impl BedrockClient {
         filtered_message: String,
         send_packet: bool,
     ) {
+        let _ = self.leave_reason.set(LeaveReason::Kicked);
         warn!("Closing connection for {}: {message}", self.address);
         if send_packet {
             self.send_disconnect_and_close(CDisconnect {
@@ -1342,6 +1350,14 @@ impl BedrockClient {
     }
 
     pub async fn close(&self) {
+        let reason = *self.leave_reason.get_or_init(|| {
+            if self.session.is_closed() {
+                let reason = self.session.close_reason.get();
+                reason.copied().unwrap_or(LeaveReason::Quit)
+            } else {
+                LeaveReason::Unknown
+            }
+        });
         let already_cancelled = self.close_token.is_cancelled();
         self.close_token.cancel();
         if self.parent.is_some() {
@@ -1359,6 +1375,7 @@ impl BedrockClient {
             subs.drain().map(|(_, sub)| sub).collect()
         };
         for sub in active_subs {
+            let _ = sub.leave_reason.set(reason);
             sub.close_token.cancel();
         }
         if already_cancelled {
@@ -1424,6 +1441,7 @@ impl BedrockClient {
 
             if game_packet.sender_sub_client == SubClient::Main {
                 if game_packet.packet.id == SDisconnect::PACKET_ID {
+                    let _ = self.leave_reason.set(LeaveReason::Quit);
                     self.close().await;
                     return Ok(());
                 }
@@ -1488,6 +1506,7 @@ impl BedrockClient {
         }
 
         if packet.id == SDisconnect::PACKET_ID {
+            let _ = sub_client.leave_reason.set(LeaveReason::Quit);
             sub_client.close().await;
             return;
         }
@@ -2004,6 +2023,7 @@ impl BedrockClient {
             }
             SDisconnect::PACKET_ID => {
                 let _ = SDisconnect::read(reader)?;
+                let _ = self.leave_reason.set(LeaveReason::Quit);
                 self.close_token.cancel();
             }
             SPacketViolationWarning::PACKET_ID => {

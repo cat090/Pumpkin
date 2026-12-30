@@ -56,7 +56,8 @@ mod scoreboard_tests {
         ClientPlatform, DisconnectReason, GameProfile, PacketRateLimiter, PlayerConfig,
     };
     use crate::plugin::{
-        BoxFuture, EventPriority, EventRwHandler, server::packet::PacketSentEvent,
+        BoxFuture, EventPriority, EventRwHandler, player::LeaveReason,
+        server::packet::PacketSentEvent,
     };
     use crate::server::Server;
     use crate::world::scoreboard::{
@@ -198,7 +199,34 @@ mod scoreboard_tests {
                 kick.await;
             }
             tokio::time::timeout(Duration::from_secs(5), client.await_close_interrupt()).await?;
+            assert_eq!(client.leave_reason.get(), Some(&LeaveReason::Kicked));
             client.await_tasks().await;
+        }
+        for world in server.worlds.load().iter() {
+            world.level.shutdown().await;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_a_session_closed_by_the_peer_counts_as_a_quit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempfile::tempdir()?;
+        let server = crate::entity::ai::test_support::server(&folder).await?;
+        for (closed, close_reason, reason) in [
+            (true, None, LeaveReason::Quit),
+            (true, Some(LeaveReason::TimedOut), LeaveReason::TimedOut),
+            (false, None, LeaveReason::Unknown),
+        ] {
+            let client = test_client(&server).await?;
+            if let Some(reason) = close_reason {
+                let _ = client.session.close_reason.set(reason);
+            }
+            if closed {
+                client.session.close().await;
+            }
+            client.close().await;
+            assert_eq!(client.leave_reason.get(), Some(&reason));
         }
         for world in server.worlds.load().iter() {
             world.level.shutdown().await;

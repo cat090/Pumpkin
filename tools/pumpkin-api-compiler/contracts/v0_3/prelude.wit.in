@@ -139,6 +139,16 @@ interface event {
         bedrock-request,
     }
 
+    /// Why the connection ended, as observed by the server.
+    enum leave-reason {
+        /// The peer closed the connection. A transfer request alone does not confirm a transfer.
+        quit,
+        kicked,
+        timed-out,
+        shutdown,
+        unknown,
+    }
+
     /// Why a player is teleported.
     enum teleport-cause {
         ender-pearl,

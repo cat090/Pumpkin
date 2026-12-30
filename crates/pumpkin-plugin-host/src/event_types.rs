@@ -29,6 +29,8 @@ pub type InventoryChangeCause =
     pumpkin_core::plugin::api::events::inventory::inventory_contents_change::InventoryChangeCause;
 #[api(import = "event", generate_from)]
 pub type TeleportCause = pumpkin_core::plugin::api::events::player::player_teleport::TeleportCause;
+#[api(import = "event", generate_from)]
+pub type LeaveReason = pumpkin_core::plugin::api::events::player::player_leave::LeaveReason;
 #[api(import = "event")]
 pub type JavaConnectionState = pumpkin_protocol::ConnectionState;
 #[api(import = "common")]

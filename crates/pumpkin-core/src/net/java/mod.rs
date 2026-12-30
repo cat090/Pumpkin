@@ -3,7 +3,10 @@ use pumpkin_world::level::SyncChunk;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::time::Instant;
-use std::{io::Write, sync::Arc};
+use std::{
+    io::Write,
+    sync::{Arc, OnceLock},
+};
 
 use bytes::Bytes;
 use crossbeam::atomic::AtomicCell;
@@ -94,6 +97,7 @@ use crate::net::{
     ClientPlatform, GameProfile, PacketRateLimiter, PlayerConfig, decrement_pending_bytes,
 };
 use crate::plugin::api::events::world::chunk_send::ChunkSend;
+use crate::plugin::player::LeaveReason;
 use crate::plugin::player::player_custom_payload::PlayerCustomPayloadEvent;
 use crate::plugin::server::packet::PacketSentEvent;
 use crate::{error::PumpkinError, server::Server};
@@ -219,6 +223,7 @@ pub struct JavaClient {
     rt_handle: tokio::runtime::Handle,
     /// An notifier that is triggered when this client is closed.
     close_token: CancellationToken,
+    pub(super) leave_reason: Arc<OnceLock<LeaveReason>>,
     /// Per-connection FIFO of serialized packets (vanilla Netty eventLoop).
     /// Unbounded like vanilla; `MAX_PENDING_BYTES` is the limit.
     outgoing_packet_queue_send: UnboundedSender<OutgoingPacket>,
@@ -296,6 +301,7 @@ impl JavaClient {
             address: pending.address,
             connection_state: pending.connection_state,
             close_token: pending.close_token,
+            leave_reason: Arc::default(),
             spawn_pending: AtomicBool::new(false),
             join_event: AtomicCell::new(JoinEventState::Pending),
             world_transfers: TaskTracker::new(),
@@ -451,6 +457,7 @@ impl JavaClient {
         let mut buffered_bytes = 0;
 
         let timeout_reason = || {
+            let _ = self.leave_reason.set(LeaveReason::TimedOut);
             pumpkin_macros::translate_cross!(
                 translation::java::DISCONNECT_TIMEOUT,
                 translation::bedrock::DISCONNECT_TIMEOUT
@@ -459,12 +466,19 @@ impl JavaClient {
         let kick_reason = loop {
             tokio::select! {
                 biased;
-                () = server.stop_token.cancelled(), if joining => break None,
+                () = server.stop_token.cancelled(), if joining => {
+                    let _ = self.leave_reason.set(LeaveReason::Shutdown);
+                    break None;
+                }
                 () = &mut spawn_timeout, if joining => {
                     break Some(timeout_reason());
                 }
                 spawned = &mut spawn, if joining => {
-                    if !spawned || self.is_closed() || server.stop_token.is_cancelled() {
+                    if server.stop_token.is_cancelled() {
+                        let _ = self.leave_reason.set(LeaveReason::Shutdown);
+                        return;
+                    }
+                    if !spawned || self.is_closed() {
                         return;
                     }
                     joining = false;
@@ -483,7 +497,10 @@ impl JavaClient {
                     let packet = match result {
                         Some(Ok(packet)) => packet,
                         Some(Err(reason)) => break Some(reason),
-                        None => break None,
+                        None => {
+                            let _ = self.leave_reason.set(LeaveReason::Quit);
+                            break None;
+                        }
                     };
                     if joining {
                         buffered_bytes += size_of::<RawPacket>() + packet.payload.len();
@@ -1033,6 +1050,7 @@ impl JavaClient {
     }
 
     pub fn try_kick(&self, reason: &TextComponent) {
+        let _ = self.leave_reason.set(LeaveReason::Kicked);
         if let Some(data) = self.serialize_disconnect(reason) {
             let transform = self.outgoing_transform(false);
             let packet_len = data.len();
@@ -1060,6 +1078,7 @@ impl JavaClient {
     }
 
     pub async fn kick_explicit(&self, reason: &TextComponent, send_packet: bool) {
+        let _ = self.leave_reason.set(LeaveReason::Kicked);
         if send_packet && let Some(data) = self.serialize_disconnect(reason) {
             // Stalled peer: never flushes -> Close anyway.
             let _ = tokio::time::timeout(
@@ -1190,6 +1209,7 @@ impl JavaClient {
             return;
         };
         let close_token = self.close_token.clone();
+        let leave_reason = self.leave_reason.clone();
         let pending_bytes = self.pending_bytes.clone();
         let Some(writer) = self
             .network_writer
@@ -1207,6 +1227,7 @@ impl JavaClient {
                 packet_receiver,
                 writer,
                 close_token,
+                leave_reason,
                 tick_packets,
                 pending_bytes,
                 id,
@@ -1227,6 +1248,7 @@ impl JavaClient {
     /// This function does not attempt to send any disconnect packets to the client.
     /// Packets already queued are still written and flushed, bounded by `DISCONNECT_FLUSH_TIMEOUT`.
     pub fn close(&self) {
+        let _ = self.leave_reason.set(LeaveReason::Unknown);
         self.close_token.cancel();
     }
 

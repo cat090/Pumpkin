@@ -23,6 +23,7 @@ use super::{
     session::NetherNetSession,
     state::NetherNetState,
 };
+use crate::plugin::player::LeaveReason;
 
 pub(super) async fn negotiate(
     state: &NetherNetState,
@@ -255,6 +256,7 @@ impl PeerConnectionEventHandler for NetherNetEventHandler {
             && let Err(error) = session.attach_channel(channel).await
         {
             warn!("Rejected NetherNet data channel: {error}");
+            let _ = session.close_reason.set(LeaveReason::Kicked);
             session.close().await;
         }
     }
@@ -268,6 +270,9 @@ impl PeerConnectionEventHandler for NetherNetEventHandler {
                 | RTCPeerConnectionState::Closed
         ) && let Some(session) = self.session.lock().await.as_ref()
         {
+            if connection_state != RTCPeerConnectionState::Closed && !session.is_closed() {
+                let _ = session.close_reason.set(LeaveReason::TimedOut);
+            }
             session.mark_closed();
         }
     }

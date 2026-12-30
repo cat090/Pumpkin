@@ -4,6 +4,7 @@ use crate::{
         bedrock::BedrockClient,
         java::{Enqueued, JavaClient},
     },
+    plugin::player::LeaveReason,
     server::Server,
 };
 use arc_swap::ArcSwap;
@@ -13,7 +14,7 @@ use std::{
     net::{IpAddr, SocketAddr},
     num::NonZero,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
@@ -152,6 +153,7 @@ fn stale_tracking_extras(
 /// Server-side connection state for a simulated player.
 #[derive(Default)]
 pub struct SimulatedPlayerClient {
+    pub(crate) leave_reason: OnceLock<LeaveReason>,
     list_visible: AtomicBool,
     persistent: bool,
 }
@@ -166,6 +168,16 @@ pub enum ClientPlatform {
 }
 
 impl ClientPlatform {
+    pub(crate) fn leave_reason(&self) -> LeaveReason {
+        match self {
+            Self::Java(java) => java.leave_reason.get(),
+            Self::Bedrock(bedrock) => bedrock.leave_reason.get(),
+            Self::SimulatedPlayer(client) => client.leave_reason.get(),
+        }
+        .copied()
+        .unwrap_or(LeaveReason::Unknown)
+    }
+
     pub(crate) fn simulated_player(persistent: bool) -> Self {
         Self::SimulatedPlayer(SimulatedPlayerClient {
             persistent,
@@ -483,7 +495,10 @@ impl ClientPlatform {
 
     pub fn try_kick(&self, reason: DisconnectReason, message: &TextComponent) {
         match self {
-            Self::Java(java) => java.try_kick(message),
+            Self::Java(java) => {
+                let _ = java.leave_reason.set(reason.into());
+                java.try_kick(message);
+            }
             Self::Bedrock(bedrock) => bedrock.try_kick(reason, message.clone().get_text()),
             Self::SimulatedPlayer(_) => {}
         }
@@ -606,6 +621,15 @@ fn is_valid_player_name(name: &str) -> bool {
         return false;
     }
     !name.chars().any(|c| c.is_control() || c == ' ')
+}
+
+impl From<DisconnectReason> for LeaveReason {
+    fn from(reason: DisconnectReason) -> Self {
+        match reason {
+            DisconnectReason::Shutdown => Self::Shutdown,
+            _ => Self::Kicked,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]

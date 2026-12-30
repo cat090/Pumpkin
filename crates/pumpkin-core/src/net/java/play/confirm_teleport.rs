@@ -146,7 +146,8 @@ mod view_tests {
                 EventPriority,
                 entity::entity_portal::EntityPortalEvent,
                 player::{
-                    player_change_world::PlayerChangeWorldEvent, player_leave::PlayerLeaveEvent,
+                    player_change_world::PlayerChangeWorldEvent,
+                    player_leave::{LeaveReason, PlayerLeaveEvent},
                 },
             },
             server::packet::PacketSentEvent,
@@ -769,6 +770,47 @@ mod view_tests {
         assert!(Arc::ptr_eq(&player.world(), &end));
         assert!(end.players_in_credits.load().is_empty());
         assert!(!player.won_game.load(Ordering::Relaxed));
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn leave_event_distinguishes_a_peer_close_from_a_kick_and_shutdown() -> TestResult<()> {
+        use crate::net::DisconnectReason;
+
+        let (server, world, player, peer) = java_player_with_peer()?;
+        let (kicked, _peer) = join_test_player(&server, &world, "Kicked")?;
+        let (stopped, _peer2) = join_test_player(&server, &world, "Stopped")?;
+        let reasons = Arc::new(std::sync::Mutex::new(Vec::new()));
+        listen(&server, {
+            let reasons = reasons.clone();
+            move |event: &mut PlayerLeaveEvent| {
+                reasons.lock().unwrap().push(event.reason);
+            }
+        });
+
+        drop(peer);
+        player
+            .client
+            .java()
+            .ok_or("a Java client")?
+            .progress_player_packets(&player, &server)
+            .await;
+        player.remove().await;
+        for (player, reason) in [
+            (kicked, DisconnectReason::Kicked),
+            (stopped, DisconnectReason::Shutdown),
+        ] {
+            player.kick(reason, &TextComponent::text("Disconnected"));
+            player.remove().await;
+        }
+        assert_eq!(
+            *reasons.lock().unwrap(),
+            [
+                LeaveReason::Quit,
+                LeaveReason::Kicked,
+                LeaveReason::Shutdown
+            ]
+        );
         Ok(())
     }
 

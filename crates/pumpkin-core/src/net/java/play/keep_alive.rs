@@ -96,7 +96,8 @@ mod tests {
     use super::*;
     use crate::entity::ai::test_support::{java_sound_recipient, server_with};
     use crate::plugin::{
-        BoxFuture, EventRwHandler, api::events::EventPriority, server::packet::PacketSentEvent,
+        BoxFuture, EventRwHandler, api::events::EventPriority, player::LeaveReason,
+        server::packet::PacketSentEvent,
     };
     use pumpkin_data::{
         dimension::Dimension,
@@ -209,6 +210,7 @@ mod tests {
         handler.resume.notify_one();
         timeout(deadline, reader).await??;
         assert!(client.close_token.is_cancelled());
+        assert_eq!(player.client.leave_reason(), LeaveReason::TimedOut);
         server.shutdown().await;
         Ok(())
     }
@@ -250,6 +252,7 @@ mod tests {
 
         timeout(Duration::from_secs(1), reader).await??;
         assert!(client.close_token.is_cancelled());
+        assert_eq!(player.client.leave_reason(), LeaveReason::Kicked);
         server.shutdown().await;
         Ok(())
     }

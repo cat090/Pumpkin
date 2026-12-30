@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{
-    Arc, Mutex, MutexGuard,
+    Arc, Mutex, MutexGuard, OnceLock,
     atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering},
 };
 use std::time::Duration;
@@ -30,6 +30,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
 use crate::net::{MAX_PENDING_BYTES, decrement_pending_bytes};
+use crate::plugin::player::LeaveReason;
 
 /// Max wait for the disconnect flush (`kick_explicit`, writer drain on close).
 pub const DISCONNECT_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
@@ -588,6 +589,7 @@ async fn frame_batch_maybe_offload<W: AsyncWrite + Unpin + Send + 'static>(
 /// Shared, never mutated by the writer loop.
 struct WriterCtx {
     close_token: CancellationToken,
+    leave_reason: Arc<OnceLock<LeaveReason>>,
     tick_packets: Arc<TickPackets>,
     pending_bytes: Arc<AtomicUsize>,
     /// Set while a `Transform` runs. Shared with the client's `send_and_wait`.
@@ -645,6 +647,7 @@ impl FlushState {
         if self.unflushed {
             if let Err(err) = writer.flush().await {
                 if !ctx.close_token.is_cancelled() {
+                    let _ = ctx.leave_reason.set(LeaveReason::Quit);
                     warn!("Failed to flush packets for client {}: {err}", ctx.id);
                 }
                 return Err(err);
@@ -820,6 +823,7 @@ async fn write_ready_frames<W: AsyncWrite + Unpin + Send + 'static>(
 
         if let Err(err) = writer.write_frame(&mut frame).await {
             if !close_token.is_cancelled() {
+                let _ = ctx.leave_reason.set(LeaveReason::Quit);
                 warn!("Failed to send packet batch to client {id}: {err}");
             }
             return None;
@@ -869,10 +873,12 @@ async fn write_or_close<W: AsyncWrite + Unpin + Send + 'static>(
     }
 }
 
+#[expect(clippy::too_many_arguments)]
 pub(super) async fn run_outgoing_packet_writer<W: AsyncWrite + Unpin + Send + 'static>(
     mut packet_receiver: UnboundedReceiver<OutgoingPacket>,
     mut writer: TCPNetworkEncoder<W>,
     close_token: CancellationToken,
+    leave_reason: Arc<OnceLock<LeaveReason>>,
     tick_packets: Arc<TickPackets>,
     pending_bytes: Arc<AtomicUsize>,
     id: u64,
@@ -880,6 +886,7 @@ pub(super) async fn run_outgoing_packet_writer<W: AsyncWrite + Unpin + Send + 's
 ) {
     let ctx = WriterCtx {
         close_token,
+        leave_reason,
         tick_packets,
         pending_bytes,
         in_transform,
@@ -1231,6 +1238,7 @@ mod tests {
             rx,
             TCPNetworkEncoder::new(RecordingWriter { writes, flushes }),
             close,
+            Arc::default(),
             suspend,
             Arc::new(AtomicUsize::new(0)),
             0,
@@ -1249,6 +1257,7 @@ mod tests {
             rx,
             TCPNetworkEncoder::new(GatedWriter { writes, gate }),
             close,
+            Arc::default(),
             tick_packets(0),
             Arc::new(AtomicUsize::new(0)),
             0,
@@ -1302,6 +1311,7 @@ mod tests {
                 flushes: Arc::new(AtomicUsize::new(0)),
             }),
             CancellationToken::new(),
+            Arc::default(),
             tick_packets(0),
             pending.clone(),
             0,
@@ -1366,6 +1376,7 @@ mod tests {
                     flushes: flushes.clone(),
                 })),
                 close.clone(),
+                Arc::default(),
                 tick_packets(1),
                 Arc::new(AtomicUsize::new(4)),
                 0,
@@ -1431,6 +1442,7 @@ mod tests {
                 flushes: Arc::new(AtomicUsize::new(0)),
             }),
             CancellationToken::new(),
+            Arc::default(),
             tick_packets(0),
             pending.clone(),
             0,
@@ -1485,6 +1497,7 @@ mod tests {
                     flushes: Arc::new(AtomicUsize::new(0)),
                 }),
                 CancellationToken::new(),
+                Arc::default(),
                 tick_packets(0),
                 pending.clone(),
                 0,
@@ -1554,6 +1567,7 @@ mod tests {
                     flushes: Arc::new(AtomicUsize::new(0)),
                 }),
                 CancellationToken::new(),
+                Arc::default(),
                 tick_packets(0),
                 pending.clone(),
                 0,
@@ -1591,6 +1605,7 @@ mod tests {
                 flushes: Arc::new(AtomicUsize::new(0)),
             }),
             CancellationToken::new(),
+            Arc::default(),
             tick_packets(0),
             pending.clone(),
             0,
@@ -1627,6 +1642,7 @@ mod tests {
                 flushes: Arc::new(AtomicUsize::new(0)),
             }),
             close.clone(),
+            Arc::default(),
             tick_packets(0),
             pending.clone(),
             0,
@@ -1667,6 +1683,7 @@ mod tests {
                 flushes: Arc::new(AtomicUsize::new(0)),
             }),
             close.clone(),
+            Arc::default(),
             tick_packets(0),
             pending.clone(),
             0,
@@ -1703,6 +1720,7 @@ mod tests {
                 flushes: Arc::new(AtomicUsize::new(0)),
             }),
             close.clone(),
+            Arc::default(),
             tick_packets(0),
             pending.clone(),
             0,
@@ -1733,6 +1751,7 @@ mod tests {
                 flushes: Arc::new(AtomicUsize::new(0)),
             }),
             CancellationToken::new(),
+            Arc::default(),
             tick_packets(0),
             pending.clone(),
             0,
@@ -1778,6 +1797,7 @@ mod tests {
                 flushes: Arc::new(AtomicUsize::new(0)),
             }),
             CancellationToken::new(),
+            Arc::default(),
             tick_packets(0),
             Arc::new(AtomicUsize::new(1)),
             0,
@@ -1834,6 +1854,7 @@ mod tests {
                 flushes: Arc::new(AtomicUsize::new(0)),
             }),
             CancellationToken::new(),
+            Arc::default(),
             tick_packets(0),
             Arc::new(AtomicUsize::new(1)),
             0,
@@ -1974,6 +1995,7 @@ mod tests {
                 flush_polls: flush_polls.clone(),
             }),
             close.clone(),
+            Arc::default(),
             tick_packets(0),
             Arc::new(AtomicUsize::new(0)),
             0,
@@ -2016,6 +2038,7 @@ mod tests {
                 flush_polls: flush_polls.clone(),
             }),
             close.clone(),
+            Arc::default(),
             tick_packets(0),
             Arc::new(AtomicUsize::new(0)),
             0,
@@ -2244,5 +2267,32 @@ mod tests {
         drop(tx);
         close.cancel();
         writer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_failed_socket_counts_as_a_quit() {
+        // The small packet fails at the flush, the big one while it is written.
+        for len in [1, 64 * 1024] {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            let (socket, peer) = tokio::io::duplex(64);
+            drop(peer);
+            let close = CancellationToken::new();
+            let leave_reason = Arc::new(OnceLock::new());
+            tx.send(OutgoingPacket::normal(Bytes::from(vec![0; len])))
+                .unwrap();
+            run_outgoing_packet_writer(
+                rx,
+                TCPNetworkEncoder::new(tokio::io::BufWriter::new(socket)),
+                close.clone(),
+                leave_reason.clone(),
+                tick_packets(0),
+                Arc::new(AtomicUsize::new(len)),
+                0,
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await;
+            assert!(close.is_cancelled());
+            assert_eq!(leave_reason.get(), Some(&LeaveReason::Quit));
+        }
     }
 }

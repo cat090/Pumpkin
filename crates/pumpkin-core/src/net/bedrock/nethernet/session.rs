@@ -2,7 +2,7 @@ use std::{
     future::Future,
     net::SocketAddr,
     sync::{
-        Arc, Mutex as StdMutex,
+        Arc, Mutex as StdMutex, OnceLock,
         atomic::{AtomicBool, AtomicU8, Ordering},
     },
     time::Duration,
@@ -20,6 +20,7 @@ use webrtc::{
 };
 
 use super::ice_router::Registration;
+use crate::plugin::player::LeaveReason;
 
 const RELIABLE_CHANNEL: &str = "ReliableDataChannel";
 const UNRELIABLE_CHANNEL: &str = "UnreliableDataChannel";
@@ -64,6 +65,8 @@ pub struct NetherNetSession {
     open_channels: AtomicU8,
     accepted: AtomicBool,
     closed: CancellationToken,
+    /// Set when the session ends for another reason than the peer closing it.
+    pub(in crate::net::bedrock) close_reason: OnceLock<LeaveReason>,
     client_public_key: Option<PublicKey>,
     address: SocketAddr,
     incoming: mpsc::Sender<IncomingSession>,
@@ -88,6 +91,7 @@ impl NetherNetSession {
             open_channels: AtomicU8::new(0),
             accepted: AtomicBool::new(false),
             closed: CancellationToken::new(),
+            close_reason: OnceLock::new(),
             client_public_key,
             address,
             incoming,
@@ -155,6 +159,7 @@ impl NetherNetSession {
                                 "Invalid NetherNet message from {}: {error}",
                                 session.address
                             );
+                            let _ = session.close_reason.set(LeaveReason::Kicked);
                             break;
                         }
                     }

@@ -5195,6 +5195,16 @@ interface event {
         bedrock-request,
     }
 
+    /// Why the connection ended, as observed by the server.
+    enum leave-reason {
+        /// The peer closed the connection. A transfer request alone does not confirm a transfer.
+        quit,
+        kicked,
+        timed-out,
+        shutdown,
+        unknown,
+    }
+
     /// Why a player is teleported.
     enum teleport-cause {
         ender-pearl,
@@ -5272,6 +5282,11 @@ interface event {
         /// The message to display when the player leaves.
         leave-message: text-component,
         cancelled: bool
+    }
+
+    record player-leave-details {
+        /// The first known reason for the disconnect.
+        reason: leave-reason
     }
 
     /// A transfer request that a blocking handler can cancel or redirect.
@@ -8641,6 +8656,9 @@ interface event {
 
         get-player-leave: func() -> result<player-leave-event>;
         set-player-leave: func(data: player-leave-event) -> result;
+        /// Separate from the original record so older handlers can still read and update it.
+        player-leave-details: func() -> result<player-leave-details>;
+        set-player-leave-details: func(data: player-leave-details) -> result;
 
         get-player-transfer: func() -> result<player-transfer-event>;
         set-player-transfer: func(data: player-transfer-event) -> result;

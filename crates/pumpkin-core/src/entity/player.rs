@@ -7135,7 +7135,8 @@ impl Player {
             if event.cancelled {
                 return;
             }
-            if matches!(self.client.as_ref(), ClientPlatform::SimulatedPlayer(_)) {
+            if let ClientPlatform::SimulatedPlayer(client) = self.client.as_ref() {
+                let _ = client.leave_reason.set(reason.into());
                 let server_clone = server.clone();
                 server.spawn_task(async move {
                     if let Err(error) = player_arc.disconnect_simulated(&server_clone, true).await {

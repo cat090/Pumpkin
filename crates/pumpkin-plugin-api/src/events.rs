@@ -28,7 +28,10 @@
 
 use std::{fmt, marker::PhantomData, sync::Arc};
 
-pub use crate::host::event::{Event, EventPriority, EventType, TeleportCause, TeleportDetails};
+pub use crate::host::event::{
+    Event, EventPriority, EventType, LeaveReason, PlayerLeaveDetails, TeleportCause,
+    TeleportDetails,
+};
 use crate::{
     Context, Server,
     registry::{LocalBoxFuture, Registry},

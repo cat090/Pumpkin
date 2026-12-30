@@ -295,6 +295,7 @@ event_kinds! {
         RaidStopEvent => RaidStop, get_raid_stop, set_raid_stop;
     }
     extensions {
+        PlayerLeaveEvent => player_leave_details, set_player_leave_details, PlayerLeaveDetails;
         PlayerTeleportEvent => teleport_details, set_teleport_details, TeleportDetails;
         InventoryClickEvent => inventory_click_details, set_inventory_click_details, InventoryClickDetails;
         InventoryCloseEvent => inventory_close_details, set_inventory_close_details, InventoryCloseDetails;
